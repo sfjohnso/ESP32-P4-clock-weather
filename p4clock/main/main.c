@@ -60,9 +60,7 @@ static const char *TAG = "p4clock";
 static esp_lcd_panel_io_handle_t lcd_io;
 static SemaphoreHandle_t lcd_done;
 static uint16_t *bounce;
-static const uint8_t MADCTL[2] = { 0x28, 0xE8 };   // landscape, and the same rotated 180 degrees
-static int rot;                                    // 0/1: index into MADCTL
-static volatile bool flip_req;                     // set by touch_task, handled by ui_task
+static const uint8_t MADCTL = 0x28;                // landscape (MV), BGR
 enum { UI_CLOCK, UI_SET, UI_RING };
 static volatile int ui_mode;                       // which screen ui_task shows (touch_task reads it)
 static volatile bool t_down;                       // the current touch in screen coordinates (touch_task writes)
@@ -170,7 +168,7 @@ static void lcd_init(void)
     vTaskDelay(pdMS_TO_TICKS(120));
     cmd(0xF0, (uint8_t[]){0xC3}, 1);
     cmd(0xF0, (uint8_t[]){0x96}, 1);
-    cmd(0x36, &MADCTL[rot], 1);               // landscape (MV), BGR
+    cmd(0x36, &MADCTL, 1);                    // landscape (MV), BGR
     cmd(0x3A, (uint8_t[]){0x55}, 1);          // 16 bits/pixel
     cmd(0xB4, (uint8_t[]){0x01}, 1);
     cmd(0xF0, (uint8_t[]){0x3C}, 1);
@@ -871,14 +869,6 @@ static void ui_task(void *arg)
             night = synced && !settings.tz_needed && (tm.tm_hour >= NIGHT_START_HOUR || tm.tm_hour < NIGHT_END_HOUR);
         else night = 0;                                  // the camera has not been read yet
 
-        if (flip_req) {                                  // screen was touched: rotate 180 degrees
-            flip_req = false;
-            rot ^= 1;
-            cmd(0x36, &MADCTL[rot], 1);
-            cur_night = -1;                              // forces the full repaint below
-            last_pv = -1;                                // and a repaint of the setup screen
-            ESP_LOGI(TAG, "touch: display rotated %s", rot ? "180" : "back to normal");
-        }
         if (alarm_state == ALARM_RINGING) {              // the alarm sounds: its screen goes over everything
             if (ui_mode != UI_RING) {
                 ui_mode = UI_RING;
@@ -977,13 +967,12 @@ static void ui_task(void *arg)
 }
 
 // ---------------------------------------------------------------------------
-// Touch: FT6336-style chip at I2C 0x38 (SDA7 SCL8, reset GPIO29). Any new touch flips the screen.
+// Touch: FT6336-style chip at I2C 0x38 (SDA7 SCL8, reset GPIO29).. A long touch on the clock opens the setup page.
 // ---------------------------------------------------------------------------
 #define PIN_TP_RST 29
 #define PIN_SDA 7
 #define PIN_SCL 8
 static i2c_master_bus_handle_t i2c_bus;       // shared by the touch chip and the camera (created in app_main)
-#define FLIP_LOCKOUT_MS 800                  // ignore touches right after a flip
 #define HOLD_MS 5000                         // holding the screen this long opens the setup page
 
 static void touch_task(void *arg)
@@ -1000,8 +989,8 @@ static void touch_task(void *arg)
     i2c_master_dev_handle_t dev;
     ESP_ERROR_CHECK(i2c_master_bus_add_device(i2c_bus, &dc, &dev));
 
-    bool was_down = false, flipped_at_press = false, hold_done = false, hold_ok = false;
-    int64_t last_flip_ms = -FLIP_LOCKOUT_MS, down_since_ms = 0;
+    bool was_down = false, hold_done = false, hold_ok = false;
+    int64_t down_since_ms = 0;
     while (1) {
         uint8_t reg = 0x02, b[5] = { 0 };                // register 2 = number of touch points, then x and y
         if (i2c_master_transmit_receive(dev, &reg, 1, b, sizeof b, 100) == ESP_OK) {
@@ -1012,7 +1001,6 @@ static void touch_task(void *arg)
                 int rx = ((b[1] & 0x0F) << 8) | b[2], ry = ((b[3] & 0x0F) << 8) | b[4];
                 int sx = ry, sy = LCD_H - 1 - rx;
                 if (rx > 3000 || ry > 3000) sx = sy = -1;      // the chip reports 4095,4095 for a phantom point
-                else if (rot) { sx = LCD_W - 1 - sx; sy = LCD_H - 1 - sy; }
                 t_x = sx;
                 t_y = sy;
             }
@@ -1021,22 +1009,15 @@ static void touch_task(void *arg)
                 t_seq++;
                 down_since_ms = now_ms;
                 hold_done = false;
-                flipped_at_press = false;
                 hold_ok = false;
                 if (alarm_state == ALARM_RINGING) {
                     alarm_snooze();                      // a tap silences the alarm for a while
-                } else if (ui_mode == UI_CLOCK) {        // clock screen: a touch flips the display, a long one opens setup
+                } else if (ui_mode == UI_CLOCK) {        // clock screen: a long touch opens setup
                     hold_ok = true;
-                    flipped_at_press = now_ms - last_flip_ms >= FLIP_LOCKOUT_MS;
-                    if (flipped_at_press) {
-                        flip_req = true;
-                        last_flip_ms = now_ms;
-                    }
                 }
             }
             if (down && hold_ok && !hold_done && now_ms - down_since_ms >= HOLD_MS) {
                 hold_done = true;
-                if (flipped_at_press) flip_req = true;     // undo the flip this touch started
                 ESP_LOGI(TAG, "touch held: opening the setup page");
                 portal_start(NULL);
             }

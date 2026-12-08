@@ -136,10 +136,6 @@ If the router is down it keeps retrying. If one weather request fails it keeps t
 old reading and tries again after a minute. The "weather updated N min ago" line at
 the bottom tells you how fresh the data is.
 
-**Flipping the screen:** touch it anywhere and the picture rotates 180 degrees (touch
-again to flip back), handy when the board is mounted upside-down. The board starts
-in the normal orientation after every power-up.
-
 ## Night mode (the camera as a light sensor)
 
 The OV5647 camera on the back of the board measures the room's light; no picture is ever taken
@@ -178,7 +174,7 @@ lit room, up to 64x in the dark.
   updated the C6 firmware.
 * **Touch:** FT6336-style controller at I2C address 0x38 (SDA 7, SCL 8). Its reset
   line (GPIO 29) must be driven high; its interrupt is GPIO 50 (not used here, the
-  program polls). The rotation is the panel's MADCTL byte, `0x28` or `0xE8`.
+  program polls). The orientation is the panel's MADCTL byte, `0x28` (landscape).
 * **Flash:** `sdkconfig.defaults` sets 16 MB flash and the large single-app partition
   table; the application is about 1 MB.
 
