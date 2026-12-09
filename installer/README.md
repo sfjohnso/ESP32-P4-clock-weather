@@ -54,7 +54,7 @@ app, tap **LAUNCH**. The **Reset** button always returns to the menu. See `launc
 
 ## The alarm
 
-The clock has one daily alarm. A bell in the top corner of the right-hand column is solid when the alarm is on and an
+The clock has one daily alarm. A bell next to the time zone, under the dial, is solid when the alarm is on and an
 outline when it is off, and the bottom line says when it will ring.
 
 - **Set it:** hold the **BOOT** button for about 1.5 seconds. Use the arrows for the hour, minute and AM/PM, then tap

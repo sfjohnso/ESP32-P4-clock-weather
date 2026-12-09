@@ -449,9 +449,8 @@ static void draw_header(void)
     region_begin(RW, 20);
     char lbl[sizeof settings.label];
     strlcpy(lbl, settings.label, sizeof lbl);
-    while (lbl[0] && text_w(&f_lbl, lbl) > RW - 64) lbl[strlen(lbl) - 1] = 0;  // keep it inside the column, clear of the bell
+    while (lbl[0] && text_w(&f_lbl, lbl) > RW - 8) lbl[strlen(lbl) - 1] = 0;   // keep it inside the column
     draw_text_c(&sc, &f_lbl, RW / 2, 14, lbl, P.loc);
-    draw_bell(RW - 20, 0, settings.alarm_on);
     region_end(RX, HDR_Y);
 }
 
@@ -463,11 +462,12 @@ static void draw_time(const struct tm *tm)
     snprintf(ap, sizeof ap, "%s", tm->tm_hour < 12 ? "AM" : "PM");
     strftime(zn, sizeof zn, "%Z", tm);                   // PST / PDT / ... from TZ_POSIX
     int tw = text_w(&f_time, t), aw = text_w(&f_val, ap), zw = text_w(&f_val, zn);
-    int x = (LEFT_W - (tw + 6 + aw + 6 + zw)) / 2;
+    int x = (LEFT_W - (tw + 6 + aw + 6 + zw + 8 + 18)) / 2;      // 18 px bell after the zone: all time information on the left
     region_begin(LEFT_W, TIME_H);
     draw_text(&sc, &f_time, x, 22, t, P.text);
     draw_text(&sc, &f_val, x + tw + 6, 22, ap, P.date);
     draw_text(&sc, &f_val, x + tw + 6 + aw + 6, 22, zn, P.date);
+    draw_bell(x + tw + 6 + aw + 6 + zw + 8, 4, settings.alarm_on);
     region_end(0, TIME_Y);
 }
 
