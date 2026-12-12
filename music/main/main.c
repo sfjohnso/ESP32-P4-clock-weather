@@ -103,6 +103,22 @@ static void flush(void)
     while (chunks--) xSemaphoreTake(lcd_done, portMAX_DELAY);
 }
 
+// Sends only rows y0..y1-1 (y0 even, so the start stays 128-byte aligned)
+static void flush_rows(int y0, int y1)
+{
+    cmd(0x2A, (uint8_t[]){ 0, 0, (LCD_W - 1) >> 8, (LCD_W - 1) & 0xFF }, 4);
+    cmd(0x2B, (uint8_t[]){ y0 >> 8, y0 & 0xFF, (y1 - 1) >> 8, (y1 - 1) & 0xFF }, 4);
+    int total = (y1 - y0) * LCD_W, sent = 0, chunks = 0;
+    const uint16_t *src = fb + y0 * LCD_W;
+    while (sent < total) {
+        int n = total - sent < CHUNK_PX ? total - sent : CHUNK_PX;
+        ESP_ERROR_CHECK(esp_lcd_panel_io_tx_color(lcd_io, sent ? 0x3C : 0x2C, src + sent, n * 2));
+        sent += n;
+        chunks++;
+    }
+    while (chunks--) xSemaphoreTake(lcd_done, portMAX_DELAY);
+}
+
 static void display_init(void)
 {
     gpio_config_t o = { .pin_bit_mask = 1ULL << PIN_LCD_RST, .mode = GPIO_MODE_OUTPUT };
@@ -577,6 +593,30 @@ static long id3_read(FILE *f, char *title, size_t tn)
 
 typedef enum { END_EOF, END_SKIP, END_NEWREQ, END_ERROR } end_t;
 
+// VU levels, 0..32768 linear, per channel: a meter with a fast rise and a ~40 dB/s fall, plus a peak-hold marker
+static volatile int vu_lvl[2], vu_hold[2];
+static int hold_age[2];
+
+static void vu_update(const int16_t *s, int n)
+{
+    int pk[2] = { 0, 0 };
+    for (int i = 0; i < n; i++) {
+        int l = s[2 * i], r = s[2 * i + 1];
+        if (l < 0) l = -l;
+        if (r < 0) r = -r;
+        if (l > pk[0]) pk[0] = l;
+        if (r > pk[1]) pk[1] = r;
+    }
+    for (int c = 0; c < 2; c++) {
+        int v = (int)(vu_lvl[c] * 0.88f);
+        vu_lvl[c] = pk[c] > v ? pk[c] : v;
+        if (pk[c] >= vu_hold[c]) { vu_hold[c] = pk[c]; hold_age[c] = 0; }
+        else if (++hold_age[c] > 30) vu_hold[c] = (int)(vu_hold[c] * 0.95f);       // hold ~0.8 s, then fall
+    }
+}
+
+static void vu_clear(void) { vu_lvl[0] = vu_lvl[1] = vu_hold[0] = vu_hold[1] = 0; }
+
 static mp3dec_t dec;
 static uint8_t inbuf[16 * 1024];
 static mp3d_sample_t pcm[MINIMP3_MAX_SAMPLES_PER_FRAME];
@@ -611,6 +651,7 @@ static end_t play_file(const char *name, const char *path)
         if (req_album >= 0) { result = END_NEWREQ; break; }
         if (req_skip) { result = END_SKIP; break; }
         if (paused) {
+            vu_clear();
             es_w(0x31, 0x60);                          // mute the DAC while paused (no click, no hiss)
             while (paused && req_album < 0 && !req_skip) vTaskDelay(pdMS_TO_TICKS(20));
             es_w(0x31, 0x00);
@@ -641,6 +682,7 @@ static end_t play_file(const char *name, const char *path)
             for (int i = 0; i < ns; i++) stereo[2 * i] = stereo[2 * i + 1] = pcm[i];
             out = stereo;
         }
+        vu_update(out, ns);
         size_t w;
         i2s_channel_write(tx, out, ns * 2 * sizeof(int16_t), &w, portMAX_DELAY);
         samples += ns;
@@ -684,6 +726,7 @@ static void player_task(void *arg)
             st.finished = 1;
             st.elapsed_s = 0;
             st.progress = 0;
+            vu_clear();
             ESP_LOGI(TAG, "album finished");
         }
     }
@@ -703,8 +746,8 @@ static void player_task(void *arg)
 #define BTN_H 40
 
 typedef struct { int x, y, w, h; } box_t;
-static const box_t B_PLAY = { 20, 156, 170, 70 }, B_NEXT = { 200, 156, 130, 70 }, B_ALBUM = { 340, 156, 120, 70 };
-static const box_t B_VDN = { 20, 244, 80, 56 }, B_VUP = { 380, 244, 80, 56 };
+static const box_t B_PLAY = { 20, 154, 170, 54 }, B_NEXT = { 200, 154, 130, 54 }, B_ALBUM = { 340, 154, 120, 54 };
+static const box_t B_VDN = { 20, 220, 80, 56 }, B_VUP = { 380, 220, 80, 56 };
 static const box_t B_ALBUMS = { 350, 0, 130, HEAD_H }, B_NOWPLAYING = { 300, 0, 180, HEAD_H };
 
 static bool hit(const box_t *b, int x, int y) { return x >= b->x && x < b->x + b->w && y >= b->y && y < b->y + b->h; }
@@ -769,6 +812,48 @@ static void draw_list(void)
 
 static void box_fill(const box_t *b, uint16_t c) { rect(b->x, b->y, b->w, b->h, c); }
 
+// Stereo VU meter at the bottom of the screen, growing out from the center (L to the left, R to the right): 23 segments each, -48..0 dB,
+// green / yellow (above -12) / red (above -4), with a peak-hold marker. It reads the level after the
+// volume control (the codec's gain is 3 dB per step), so it follows the volume buttons.
+#define METER_Y 292                         // even, so flush_rows stays aligned
+#define METER_H 26
+#define METER_SEGS 23
+#define METER_PITCH 10
+#define C_VU_G RGB(60, 200, 80)
+#define C_VU_Y RGB(240, 200, 40)
+#define C_VU_R RGB(240, 60, 50)
+
+static int vu_segs(int v)                   // lit segments for a linear level
+{
+    if (v <= 0 || volume <= 0) return 0;
+    float db = 20.0f * log10f(v / 32768.0f) - 3.0f * (VOL_MAX - volume);
+    int n = (int)((db + 48.0f) * METER_SEGS / 48.0f);
+    return n < 0 ? 0 : n > METER_SEGS ? METER_SEGS : n;
+}
+
+static uint32_t meter_now(int *lit, int *hold)
+{
+    for (int c = 0; c < 2; c++) { lit[c] = vu_segs(vu_lvl[c]); hold[c] = vu_segs(vu_hold[c]); }
+    return (uint32_t)(lit[0] | lit[1] << 6 | hold[0] << 12 | hold[1] << 18);
+}
+
+static void draw_meter(void)
+{
+    int lit[2], hold[2];
+    meter_now(lit, hold);
+    set_clip(0, 0, LCD_W, LCD_H);
+    rect(0, METER_Y, LCD_W, METER_H, C_BG);
+    for (int c = 0; c < 2; c++) {
+        int y = METER_Y + 3;
+        for (int i = 0; i < METER_SEGS; i++) {
+            float db = -48.0f + 48.0f * (i + 1) / METER_SEGS;
+            uint16_t col = db > -4 ? C_VU_R : db > -12 ? C_VU_Y : C_VU_G;
+            bool on = i < lit[c] || (hold[c] > 0 && i == hold[c] - 1);
+            rect(c ? 242 + i * METER_PITCH : 229 - i * METER_PITCH, y, METER_PITCH - 1, 20, on ? col : C_LINE);   // L grows left from the center, R right
+        }
+    }
+}
+
 static void draw_player(void)
 {
     set_clip(0, 0, LCD_W, LCD_H);
@@ -803,17 +888,19 @@ static void draw_player(void)
     else { rect(cx - 16, cy - 20, 11, 40, C_BTN_TEXT); rect(cx + 5, cy - 20, 11, 40, C_BTN_TEXT); }
     // next track
     box_fill(&B_NEXT, C_HEAD);
-    cx = B_NEXT.x + B_NEXT.w / 2; cy = B_NEXT.y + B_NEXT.h / 2;
+    cx = B_NEXT.x + B_NEXT.w / 2; cy = B_NEXT.y + B_NEXT.h / 2 - 6;
     tri(cx - 20, cy, 26, 36, C_TEXT);
     rect(cx + 10, cy - 18, 8, 37, C_TEXT);
     // next album
     box_fill(&B_ALBUM, C_HEAD);
-    cx = B_ALBUM.x + B_ALBUM.w / 2; cy = B_ALBUM.y + B_ALBUM.h / 2;
+    cx = B_ALBUM.x + B_ALBUM.w / 2; cy = B_ALBUM.y + B_ALBUM.h / 2 - 6;
     tri(cx - 28, cy, 22, 36, C_TEXT);
     tri(cx - 6, cy, 22, 36, C_TEXT);
     rect(cx + 20, cy - 18, 8, 37, C_TEXT);
-    text(B_NEXT.x + (B_NEXT.w - text_w("TRACK", 1)) / 2, B_NEXT.y + B_NEXT.h - 17, "TRACK", C_DIM, 1);
-    text(B_ALBUM.x + (B_ALBUM.w - text_w("ALBUM", 1)) / 2, B_ALBUM.y + B_ALBUM.h - 17, "ALBUM", C_DIM, 1);
+    text(B_NEXT.x + (B_NEXT.w - text_w("TRACK", 1)) / 2, B_NEXT.y + B_NEXT.h - 16, "TRACK", C_DIM, 1);
+    text(B_ALBUM.x + (B_ALBUM.w - text_w("ALBUM", 1)) / 2, B_ALBUM.y + B_ALBUM.h - 16, "ALBUM", C_DIM, 1);
+
+    draw_meter();
 
     // volume
     box_fill(&B_VDN, C_HEAD);
@@ -881,6 +968,7 @@ void app_main(void)
     screen_t drawn_screen = (screen_t)-1;
     uint32_t drawn_sig = 0;
     bool dirty = true;
+    uint32_t meter_sig = 0;
     while (1) {
         int x, y;
         bool down = touch_read(&x, &y);
@@ -959,6 +1047,11 @@ void app_main(void)
             flush();
             drawn_screen = screen;
             dirty = false;
+            if (screen == SCREEN_PLAYER) { int a[2], b[2]; meter_sig = meter_now(a, b); }
+        } else if (screen == SCREEN_PLAYER) {          // the meter alone, ~30 times a second
+            int a[2], b[2];
+            uint32_t m = meter_now(a, b);
+            if (m != meter_sig) { meter_sig = m; draw_meter(); flush_rows(METER_Y, METER_Y + METER_H); }
         }
         vTaskDelay(1);
     }
